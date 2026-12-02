@@ -46,6 +46,8 @@ export default function Comparison({
     // default branch should not be rewritten, this will not go out of date
     // unless the refs are updated
     staleTime: Infinity,
+    retry: (failureCount, error) =>
+      !(error instanceof IncompleteComparisonError) && failureCount < 3,
   });
 
   return (
@@ -83,30 +85,46 @@ export default function Comparison({
   );
 }
 
+const COMPARE_PAGE_SIZE = 100;
+
+// Retrying can't fix GitHub truncating the comparison, it only delays the error.
+class IncompleteComparisonError extends Error {}
+
 async function getCommitComparison(
   octokit: Octokit,
   ownerRepo: OwnerRepo,
   baseSha: string,
   prodSha: string,
 ): Promise<CommitComparison> {
-  // Unpaginated, compare returns only the newest 250 commits.
-  // Pages come back oldest first, so concatenating them keeps the order.
-  const pages: Array<CommitComparison> = [];
-  for await (const { data } of octokit.paginate.iterator(
-    "GET /repos/{owner}/{repo}/compare/{basehead}",
-    { ...ownerRepo, basehead: `${prodSha}...${baseSha}`, per_page: 100 },
-  )) {
-    // octokit types every page as a list, but compare pages are whole comparisons.
-    pages.push(data as unknown as CommitComparison);
-  }
-  const commits = pages.flatMap((page) => page.commits);
-  // octokit turns a 409 into an empty page instead of throwing.
-  if (commits.length !== pages[0].total_commits) {
-    throw new Error(
-      `Loaded ${commits.length} of ${pages[0].total_commits} commits in the comparison`,
+  // Unpaginated, compare returns only the newest 250 commits. Each page is a
+  // slow server-side compare, so fetch the rest in parallel once page 1 gives
+  // the total. Pages are oldest first, so concatenating keeps the order.
+  const getPage = async (page: number): Promise<CommitComparison> => {
+    const { data } = await octokit.request(
+      "GET /repos/{owner}/{repo}/compare/{basehead}",
+      {
+        ...ownerRepo,
+        basehead: `${prodSha}...${baseSha}`,
+        per_page: COMPARE_PAGE_SIZE,
+        page,
+      },
+    );
+    return data;
+  };
+  const first = await getPage(1);
+  const pageCount = Math.ceil(first.total_commits / COMPARE_PAGE_SIZE);
+  const rest = await Promise.all(
+    Array.from({ length: pageCount - 1 }, (_value, index) =>
+      getPage(index + 2),
+    ),
+  );
+  const commits = [first, ...rest].flatMap((page) => page.commits);
+  if (commits.length !== first.total_commits) {
+    throw new IncompleteComparisonError(
+      `Loaded ${commits.length} of ${first.total_commits} commits in the comparison`,
     );
   }
-  return { ...pages[0], commits };
+  return { ...first, commits };
 }
 
 function errorMessage(error: unknown): string {
